@@ -25,26 +25,30 @@ class Parameters:
 
 def generate_parameters(num_assets: int, time_horizon: int, min_hold: int, seed_number = 100) -> Parameters:
     # CAPEX constraint
-    C_CAPEX: float = 500.0
+    C_CAPEX: float = 200.0
 
     #Minimum holding
     holding_time = np.ones(num_assets) * min_hold
 
     #initial positions
-    x_initial = np.zeros(num_assets)  # Initialize with zeros or any other desired initial positions
+    x_initial = np.ones(num_assets) * 0.5  # Initialize with zeros or any other desired initial positions
 
     #Randomly generated expected returns and costs for each asset at each time period
     rng = np.random.default_rng(seed_number)
-    b = rng.uniform(-10, 10, size=(num_assets, time_horizon))
-    cost = rng.uniform(0, 10, size=(num_assets, time_horizon))
+    b = rng.uniform(-10, 10, size=(num_assets, time_horizon + 1))
+    cost = rng.uniform(0, 10, size=(num_assets, time_horizon + 1))
 
     #Upper/Lower bound
     L = rng.uniform(0, 0.5, size=(num_assets, time_horizon))
     U = rng.uniform(0.5, 1.0, size=(num_assets, time_horizon))
 
+    #combine initial positions with upper/lower bounds so total time periods will be time_horizon + 1
+    L = np.concatenate((x_initial[:, None], L), axis=1)
+    U = np.concatenate((x_initial[:, None], U), axis=1)
+
     return Parameters(
         num_assets = num_assets, 
-        time_horizon = time_horizon, 
+        time_horizon = time_horizon + 1,  # +1 to account for the initial positions
         C_CAPEX = C_CAPEX,
         b = b,
         cost = cost,
@@ -81,10 +85,11 @@ def det_ef_opt(parameters: Parameters, bpp = False, tighterM = False, vb = False
         - decision_variables: A dictionary of decision variable names and their optimal values.
     """
 
-    time_horizon = parameters.b.shape[1]  # b is a 2D array with shape (num_assets, time_horizon)
-    num_assets = len(parameters.b)  # Number of assets
+    time_horizon = parameters.U.shape[1]  # U is a 2D array with shape (num_assets, time_horizon)
+    num_assets = len(parameters.U)  # Number of assets
 
     print(f"Number of assets: {num_assets}, Time horizon: {time_horizon}")
+    print(f"Bound Preprocessing: {bpp}, Tighter M: {tighterM}, Variable Bounds: {vb}")
 
     m = gp.Model("Deterministic_Equivalent_Optimization")
 
@@ -105,204 +110,43 @@ def det_ef_opt(parameters: Parameters, bpp = False, tighterM = False, vb = False
 
     if bpp is True:
         #bound preprocess routine
-        def bound_preprocess(parameters):
-            """
-            This function preprocesses the upper and lower bounds for each asset at each time period.
-
-            Parameters:
-            parameters (dataclass): A dataclass containing all the necessary parameters for the optimization, including:
-                - U: A 2D array of shape (num_assets, time_horizon) representing the upper bounds for each asset at each time period.
-                - L: A 2D array of shape (num_assets, time_horizon) representing the lower bounds for each asset at each time period.
-                - holding_time: A 1D array of shape (num_assets,) representing the minimum holding time for each asset.
-            """
-
-            u = parameters.U.copy()
-            l = parameters.L.copy()
-            h = parameters.holding_time
-
-            time_horizon = parameters.U.shape[1]  # U is a 2D array with shape (num_assets, time_horizon)
-            num_assets = len(parameters.U)
-
-            for j in range(num_assets):
-                for t in range(time_horizon - 1):
-                    alpha = min(u[j, s] for s in range(t + 1, min(time_horizon, t + 1 + int(h[j]))))
-                    replacement = max(u[j, t-1], alpha)
-                    if u[j, t] > replacement:
-                        u[j, t] = replacement
-
-                    beta = max(l[j, s] for s in range(t + 1, min(time_horizon, t + 1 + int(h[j]))))
-                    replacement = min(l[j, t-1], beta)
-                    if l[j, t] < replacement:
-                        l[j, t] = replacement
-
-            return u, l
-
         u, l = bound_preprocess(parameters)
     else:
         u = parameters.U
         l = parameters.L
 
     if tighterM is True or vb is True:
-        temp_U = np.column_stack((parameters.x_initial, u))
-        temp_L = np.column_stack((parameters.x_initial, l))
-        
-        #Defining U_tilde and L_tilde for the tighter big-M constraints
-        U_tilde = np.full(u.shape, np.nan)
-        L_tilde = np.full(l.shape, np.nan)
-        
-        #Defining U_bar and L_bar for the tighter big-M constraints
-        U_bar = np.full(u.shape, np.nan)
-        L_bar = np.full(l.shape, np.nan)
-        
-        #Define U_tilde, L_tilde, U_bar, and L_bar based on the holding time for each asset
-        for j in range(num_assets):
-            for t in range(time_horizon):
-                U_tilde[j, t] = temp_U[j, t + 1:min(time_horizon + 2, t + 2 + int(parameters.holding_time[j]))].min()
-                L_tilde[j, t] = temp_L[j, t + 1:min(time_horizon + 2, t + 2 + int(parameters.holding_time[j]))].max()
-        
-                if t == 0:
-                    U_bar[j, t] = parameters.x_initial[j]
-                    L_bar[j, t] = parameters.x_initial[j]
-                else:
-                    U_bar[j, t] = temp_U[j, max(0, t + 1 - int(parameters.holding_time[j])):t + 1].min()
-                    L_bar[j, t] = temp_L[j, max(0, t + 1 - int(parameters.holding_time[j])):t + 1].max()
+
+        alpha_u = np.array([[alpha_U(j, s, parameters) for s in range(time_horizon)] for j in range(num_assets)])
+        alpha_l = np.array([[alpha_L(j, s, parameters) for s in range(time_horizon)] for j in range(num_assets)])
+        beta_u = np.array([[beta_U(j, s, parameters) for s in range(time_horizon)] for j in range(num_assets)])
+        beta_l = np.array([[beta_L(j, s, parameters) for s in range(time_horizon)] for j in range(num_assets)])
 
         #Variable bounds
         if vb is True:
             #Tighter Upper and Lower Bounds for Decision Variables
             for j in range(num_assets):
-                for t in range(time_horizon):
+                for t in range(1, time_horizon):
                     #Upper Bound Constraint
-                    m.addConstr(x[j, t] <= U_bar[j, t] 
-                            + gp.quicksum((U_tilde[j, s] - U_bar[j, t])*delta[j, s] for s in range(max(0, t - int(parameters.holding_time[j])), t + 1))
+                    m.addConstr(x[j, t] <= beta_u[j, t - int(parameters.holding_time[j]) - 1] 
+                            + gp.quicksum((alpha_u[j, s] - beta_u[j, t - int(parameters.holding_time[j]) - 1])*delta[j, s] for s in range(max(1, t - int(parameters.holding_time[j])), t + 1))
                             , name=f"upper_bound_{j}_{t}")
-                            
-                    m.addConstr(x[j, t] <= U_tilde[j, t] 
-                            + gp.quicksum((U_bar[j, s] - U_tilde[j, t])*delta[j, s] for s in range(t + 1, min(time_horizon, t + int(parameters.holding_time[j]) + 1)))
-                            , name=f"upper_bound_2_{j}_{t}")
-                            
-                    #Lower Bound Constraint
-                    m.addConstr(x[j, t] >= L_bar[j, t]
-                                + gp.quicksum((L_tilde[j, s] - L_bar[j, t])*delta[j, s] for s in range(max(0, t - int(parameters.holding_time[j])), t + 1))
+
+                    m.addConstr(x[j, t] >= beta_l[j, t - int(parameters.holding_time[j]) - 1]
+                                + gp.quicksum((alpha_l[j, s] - beta_l[j, t - int(parameters.holding_time[j]) - 1])*delta[j, s] for s in range(max(0, t - int(parameters.holding_time[j])), t + 1))
                                 , name=f"lower_bound_{j}_{t}")
-                            
-                    m.addConstr(x[j, t] >= L_tilde[j, t]
-                                + gp.quicksum((L_bar[j, s] - L_tilde[j, t])*delta[j, s] for s in range(t + 1, min(time_horizon, t + int(parameters.holding_time[j]) + 1)))
-                                , name=f"lower_bound_2_{j}_{t}")
-
-            """
-            #The following is a addMConstr approach to avoid repeated addConstr call. Unsure whether this is an improvement in performance. Need to test.
-
-            variables = ([x[j, t] for j in range(num_assets) for t in range(time_horizon)] + [delta[j, t] for j in range(num_assets) for t in range(time_horizon)])
-
-            rows = []
-            cols = []
-            data = []
-
-            rhs = []
-            senses = []
-            names = []
-
-            row_idx = 0
-
-            for j in range(num_assets):
-                for t in range(time_horizon):
-                    x_idx = j * time_horizon + t
-
-                    #Upper Bound for x[j, t] 1:
-
-                    rows.append(row_idx)
-                    cols.append(x_idx)
-                    data.append(1.0)
-
-                    for s in range(max(0, t - int(parameters.holding_time[j])), t + 1):
-                        coeff = U_tilde[j, s] - U_bar[j, t]
-
-                        if coeff != 0:
-                            rows.append(row_idx)
-                            cols.append(num_assets * time_horizon + j * time_horizon + s)
-                            data.append(-coeff)
-
-                    rhs.append(U_bar[j, t])
-                    senses.append("<=")
-                    names.append(f"upper_bound_{j}_{t}_1")
-                    row_idx += 1
-
-                    #Upper Bound for x[j, t] 2:
-
-                    rows.append(row_idx)
-                    cols.append(x_idx)
-                    data.append(1.0)
-
-                    for s in range(t + 1, min(time_horizon, t + 1 + int(parameters.holding_time[j]))):
-                        coeff = U_bar[j, s] - U_tilde[j, t]
-
-                        if coeff != 0:
-                            rows.append(row_idx)
-                            cols.append(num_assets * time_horizon + j * time_horizon + s)
-                            data.append(-coeff)
-
-                    rhs.append(U_tilde[j, t])
-                    senses.append("<=")
-                    names.append(f"upper_bound_{j}_{t}_2")
-
-                    row_idx += 1
-
-                    #Lower Bound for x[j, t] 1:
-                    
-                    rows.append(row_idx)
-                    cols.append(x_idx)
-                    data.append(1.0)
-
-                    for s in range(max(0, t - int(parameters.holding_time[j])), t + 1):
-                        coeff = L_tilde[j, s] - L_bar[j, t]
-
-                        if coeff != 0:
-                            rows.append(row_idx)
-                            cols.append(num_assets * time_horizon + j * time_horizon + s)
-                            data.append(-coeff)
-
-                    rhs.append(L_bar[j, t])
-                    senses.append(">=")
-                    names.append(f"lower_bound_{j}_{t}_1")
-
-                    row_idx += 1
-
-                    #Lower Bound for x[j, t] 2:
-                    rows.append(row_idx)
-                    cols.append(x_idx)
-                    data.append(1.0)
-
-                    for s in range(t + 1, min(time_horizon, t + 1 + int(parameters.holding_time[j]))):
-                        coeff = L_bar[j, s] - L_tilde[j, t]
-
-                        if coeff != 0:
-                            rows.append(row_idx)
-                            cols.append(num_assets * time_horizon + j * time_horizon + s)
-                            data.append(-coeff)
-
-                    rhs.append(L_tilde[j, t])
-                    senses.append(">=")
-                    names.append(f"lower_bound_{j}_{t}_2")
-                    
-                    row_idx += 1
-
-            #Create the sparse matrix for the constraints
-            A = coo_matrix((data, (rows, cols)), shape=(row_idx, 2 * num_assets * time_horizon)).tocsr()
-
-            m.addMConstr(A, variables, np.array(senses, dtype="S1"), np.asarray(rhs, dtype=float), name = names)"""
 
         #Tighter M
         if tighterM is True:
             #Tighter Big-M Constraints for Investment and Divestment
             for j in range(num_assets):
-                m.addConstr(x[j, 0] - parameters.x_initial[j] <= (U_tilde[j, 0] - parameters.x_initial[j]) * delta[j, 0], name=f"bigM_invest_{j}_0")
-                m.addConstr(parameters.x_initial[j] - x[j, 0] <= (parameters.x_initial[j] - L_tilde[j, 0]) * delta[j, 0], name=f"bigM_divest_{j}_0")
-                    
+                m.addConstr(x[j, 0] - parameters.x_initial[j] <= (alpha_u[j, 0] - parameters.x_initial[j]) * delta[j, 0], name=f"bigM_invest_{j}_0")
+                m.addConstr(parameters.x_initial[j] - x[j, 0] <= (parameters.x_initial[j] - alpha_l[j, 0]) * delta[j, 0], name=f"bigM_divest_{j}_0")
+
                 for t in range(1, time_horizon):
-                    m.addConstr(x[j, t] - x[j, t - 1] <= (U_tilde[j, t] - L_bar[j, t]) * delta[j, t], name=f"bigM_invest_{j}_{t}")
-                    m.addConstr(x[j, t - 1] - x[j, t] <= (U_bar[j, t] - L_tilde[j, t]) * delta[j, t], name=f"bigM_divest_{j}_{t}")
-    
+                    m.addConstr(x[j, t] - x[j, t - 1] <= (alpha_u[j, t] - alpha_l[j, t - int(parameters.holding_time[j]) - 1]) * delta[j, t], name=f"bigM_invest_{j}_{t}")
+                    m.addConstr(x[j, t - 1] - x[j, t] <= (alpha_u[j, t - int(parameters.holding_time[j]) - 1] - alpha_l[j, t]) * delta[j, t], name=f"bigM_divest_{j}_{t}")
+
     if vb is False:
         #Upper and Lower Bounds for Decision Variables
         for j in range(num_assets):
@@ -342,7 +186,7 @@ def det_ef_opt(parameters: Parameters, bpp = False, tighterM = False, vb = False
     lp.dispose()
 
     #Optimize the model
-    m.Params.Presolve = 0
+    m.Params.Presolve = -1
     m.optimize()
 
     #Check if the optimization was successful (edit later to return more information)
@@ -359,6 +203,22 @@ def det_ef_opt(parameters: Parameters, bpp = False, tighterM = False, vb = False
         return solution
     else:
         return {"status": m.status}
+
+def alpha_U(j, s, parameters):
+    alpha = min(parameters.U[j, t] for t in range(max(0, s), min(parameters.time_horizon, s + int(parameters.holding_time[j]) + 1)))
+    return alpha
+
+def alpha_L(j, s, parameters):
+    alpha = max(parameters.L[j, t] for t in range(max(0, s), min(parameters.time_horizon, s + int(parameters.holding_time[j]) + 1)))
+    return alpha
+
+def beta_U(j, s, parameters):
+    beta = min(parameters.U[j, t] for t in range(max(0, s), min(parameters.time_horizon, s + int(parameters.holding_time[j]) + 2)))
+    return beta
+
+def beta_L(j, s, parameters):
+    beta = max(parameters.L[j, t] for t in range(max(0, s), min(parameters.time_horizon, s + int(parameters.holding_time[j]) + 2)))
+    return beta
 
 def bound_preprocess(parameters):
     """
@@ -379,20 +239,20 @@ def bound_preprocess(parameters):
     num_assets = len(parameters.U)
 
     for j in range(num_assets):
-        for t in range(time_horizon - 1):
-            alpha = min(u[j, s] for s in range(t + 1, min(time_horizon, t + 1 + int(h[j]))))
+        for t in range(1, time_horizon - 1):
+            alpha = min(u[j, s] for s in range(t + 1, min(time_horizon, t + int(h[j]) + 1)))
             replacement = max(u[j, t-1], alpha)
             if u[j, t] > replacement:
                 u[j, t] = replacement
 
-            beta = max(l[j, s] for s in range(t + 1, min(time_horizon, t + 1 + int(h[j]))))
+            beta = max(l[j, s] for s in range(t + 1, min(time_horizon, t + int(h[j]) + 1)))
             replacement = min(l[j, t-1], beta)
             if l[j, t] < replacement:
                 l[j, t] = replacement
 
     return u, l
 
-def plot_bounds(u, l, x_initial, asset_idx=0, holding_time=None):
+def plot_bounds(u, l, asset_idx=0, holding_time=None):
     """
     Plot upper and lower bounds for a single asset.
 
@@ -416,20 +276,15 @@ def plot_bounds(u, l, x_initial, asset_idx=0, holding_time=None):
     if not 0 <= asset_idx < u.shape[0]:
         raise IndexError("asset_idx is out of range.")
 
-    #define initial x
-    x0 = np.asarray(x_initial)
 
     T = u.shape[1]
-    x = np.arange(0, T + 1)
-
-    upper = np.concatenate([[x0[asset_idx]], u[asset_idx]])
-    lower = np.concatenate([[x0[asset_idx]], l[asset_idx]])
+    x = np.arange(0, T)
 
     fig, ax = plt.subplots(figsize=(10, 4), layout = "constrained")
 
-    ax.step(x, upper, label="Upper bound", color="red", linewidth = 1, where = "post")
-    ax.step(x, lower, label="Lower bound", color="blue", linewidth = 1, where = "post")
-    ax.fill_between(x, lower, upper, alpha=0.25, step = "post")
+    ax.step(x, u[asset_idx], label="Upper bound", color="red", linewidth = 1, where = "post")
+    ax.step(x, l[asset_idx], label="Lower bound", color="blue", linewidth = 1, where = "post")
+    ax.fill_between(x, l[asset_idx], u[asset_idx], alpha=0.25, step = "post")
 
     ax.set_ylim(0, 1)
     ax.set_xlabel("Time")
@@ -513,7 +368,7 @@ if __name__ == "__main__":
 
     #run optimisation and track runtime
 
-    params = generate_parameters(num_assets=40, time_horizon=100, min_hold=20, seed_number=100)
+    params = generate_parameters(num_assets=40, time_horizon=100, min_hold=5, seed_number=100)
     
     # full_runtime_timer_start = time.time()
     # result = det_ef_opt(params)
@@ -527,11 +382,11 @@ if __name__ == "__main__":
     # print(f"Model Building Time: {model_building_time} seconds")
 
     #plot bounds for the first asset without preprocessing
-    fig, ax = plot_bounds(params.U, params.L, params.x_initial, asset_idx=0)
+    fig, ax = plot_bounds(params.U, params.L, asset_idx=0)
     plt.show()
 
     new_U, new_L = bound_preprocess(params)
-    fig, ax = plot_bounds(new_U, new_L, params.x_initial, asset_idx=0, holding_time=params.holding_time)
+    fig, ax = plot_bounds(new_U, new_L, asset_idx=0, holding_time=params.holding_time)
     plt.show()
 
     #run optimisation with the bound preprocess procedure and track runtime
